@@ -33,6 +33,10 @@ simulation. For example:
 
 We will implement in these simulations different industries.
 
+## 2026-11-06 Version 0.4
+
+AI help implemented. Ask your preferred AI about the most realistic values in object house.
+
 ## 2026-11-06 Version 0.3
 
 Multi-language PDF support for all PDF pages (object house, compare houses, project finance).

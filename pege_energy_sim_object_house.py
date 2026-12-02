@@ -1,5 +1,20 @@
 #!/usr/bin/env python3
-"""Object house form and helpers."""
+"""
+PEGE energy sim – Object house
+GPL 3
+
+Form, simulation and PDF generation for a single house.
+
+Progress box shows the steps of a run:
+  downloading weather
+  simulating year …
+  writing PDF pages
+  finished
+
+JSON field names stay English.
+All user-visible labels go through _t().
+"""
+
 
 from __future__ import annotations
 
@@ -18,6 +33,7 @@ from pege_energy_sim_project_finance import page_shell
 from pege_energy_sim_common import demand_form_html, DEFAULTS, default_prices, parse_demand_fields, demand_to_form_values
 from pege_energy_sim_common import thermal_and_loads, space_thermal
 
+# Returns the complete object-house form as HTML.
 def form_html(values: dict | None = None) -> bytes:
     v = values or {}
     name = html.escape(str(v.get("name") or ""))
@@ -27,7 +43,10 @@ def form_html(values: dict | None = None) -> bytes:
         _stored = location_remark(_lat, _lon, cache_dir=data_root())
     except Exception:
         _stored = ""
-    locremark = html.escape(str(v.get("locremark") or _stored))
+    # 2026-11-14-0810 Prefer the remark stored for these coordinates. A remark carried in
+    # form_values can belong to a previous location (e.g. Kenya text on a
+    # German pin).
+    locremark = html.escape(str(_stored or v.get("locremark") or ""))
     lat = html.escape(str(v.get("lat") or ""))
     lon = html.escape(str(v.get("lon") or ""))
     obj = html.escape(str(v.get("object") or ""))
@@ -101,6 +120,7 @@ def form_html(values: dict | None = None) -> bytes:
     <div>
       <label>Object name</label><br>
       <input name="object" id="objectName" value="{obj}" placeholder="" style="width:100%">
+      <button type="button" onclick="location.href='/ai-help'" style="margin-top:6px">AI help</button>
       <button type="submit" form="pvform" style="margin-top:6px">Run simulation — create PDF</button>
     </div>
     <div>
@@ -215,7 +235,8 @@ def form_html(values: dict | None = None) -> bytes:
 </script>
   {demand_block}
   <div class="actions" style="display:flex;gap:8px">
-    <button type="submit">Run — download missing files and write PDF</button>
+    <button type="button" onclick="location.href='/ai-help'">AI help</button>
+    <button type="submit">Run simulation — create PDF</button>
     <button type="button" id="saveConfig2">Save configuration</button>
     <button type="button" id="saveNew2">Save as a new configuration</button>
   </div>
@@ -361,6 +382,9 @@ document.getElementById("locationPick").addEventListener("change", function() {{
     if (nameEl) nameEl.value = name;
     if (latEl) latEl.value = loc.lat || "";
     if (lonEl) lonEl.value = loc.lon || "";
+    // 2026-12-01 17:56 A new location clears the old remark.
+    var remark = document.querySelector("[name=locremark]");
+    if (remark) remark.value = "";
   }} catch (e) {{}}
 }});
 document.getElementById("simPick").addEventListener("change", function() {{
@@ -721,6 +745,8 @@ def sidecar_to_form_values(data: dict) -> dict[str, str] | None:
             "pv": [],
         }
         for a in data["arrays"]:
+            # 2026-12-01 15:01 Keep bifacial and bifaciality so the form
+            # and a later save do not lose them.
             job["pv"].append((
                 a.get("label", ""),
                 a.get("slope"),
@@ -728,6 +754,8 @@ def sidecar_to_form_values(data: dict) -> dict[str, str] | None:
                 a.get("wp"),
                 a.get("wall_d"),
                 a.get("wall_h"),
+                a.get("bifacial", False),
+                a.get("bifaciality"),
             ))
         if job["outdir"] == "":
             job["outdir"] = Path.cwd()
@@ -887,6 +915,7 @@ def _doy(ts) -> int:
 
 
 
+# Hourly simulation loop. log() messages appear in the black progress box.
 def simulate(combined: pd.DataFrame, demand: dict, log=print, stop=None) -> dict:
     cop_map, kw_map = _maps(demand)
     batt = float(demand.get("battery_kwh") or 0)
@@ -1410,4 +1439,501 @@ def simulate(combined: pd.DataFrame, demand: dict, log=print, stop=None) -> dict
         f"emergency hours {(out['emerg_kw'] > 1e-6).sum()}"
     )
     return {"hourly": out, "demand": demand, "top5_yield": top5_rows}
+
+
+
+# 2026-11-22 22:32 AI help: select always visible, sentence in textarea
+THEMES = [
+    "Photovoltaic fields price estimates",
+    "Demand – Building",
+    "Demand – DHW",
+    "Estimate water pipe temperatures for this location",
+    "Demand – heat pump map",
+    "Estimate the values for a heat pump",
+    "Car charging",
+    "Does this place have peak demand grid fees?",
+    "Estimate a spot market price model for this location",
+    "Where can I find the spot market prices of this location",
+    "Which vendors offer at this location spot market prices for import and export",
+]
+
+def _ai_select(selected: str = "") -> str:
+    opts = '<option value="">--- select ---</option>'
+    for t in THEMES:
+        sel = " selected" if t == selected else ""
+        opts += f'<option value="{html.escape(t)}"{sel}>{html.escape(t)}</option>'
+    return f"""
+<h1>AI help about</h1>
+<select id="theme" onchange="if(this.value) location.href='/ai-help?theme=' + encodeURIComponent(this.value)" style="font-size:16px;padding:6px;width:100%;max-width:600px">
+{opts}
+</select>
+"""
+
+def ai_help_html(selected: str = "") -> str:
+    body = _ai_select(selected) + '<p style="margin-top:20px">Select a theme to open its dedicated screen.</p>'
+    from pege_energy_sim_project_finance import page_shell
+    return page_shell("AI help", body).decode("utf-8")
+
+def ai_help_theme_html(theme: str, form_values: dict) -> str:
+    lat = form_values.get("lat", "") or ""
+    lon = form_values.get("lon", "") or ""
+    locname = form_values.get("location", form_values.get("name", "")) or ""
+    # 2026-11-28 00:40 {location} means location name - latitude <number> - longitude <number>
+    loc = f"{locname} - latitude {lat} - longitude {lon}".strip(" -") if (lat or lon or locname) else "the selected location"
+    prefilled = ""
+    extra_html = ""
+    if theme == "Demand – Building":
+        # 2026-11-29 16:50 Interactive form for building / heat demand / heat curve
+        qw = form_values.get("qw") or "?"
+        tout = form_values.get("tout") or "?"
+        tin = form_values.get("tin") or "?"
+        hslope = form_values.get("hslope") or form_values.get("slope") or "?"
+        prefilled = f"""I want to simulate a house at {loc} by https://www.pege.org/energy-sim/
+
+I want to estimate the heat demand.
+Now is set in the simulation {qw} W for {tout} °C and {tin} °C
+
+I want to estimate the slope of the heat curve.
+Now is set in the simulation {hslope}."""
+        extra_html = (
+            '<table id="bld-table" style="margin-top:12px;border-collapse:collapse;width:100%">'
+            '<tr style="border-bottom:2px solid #1d3557"><th style="text-align:left;padding:6px">Mark</th>'
+            '<th style="text-align:left;padding:6px">Text</th><th style="text-align:left;padding:6px">Value</th></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="The house was built in {n}."></td>'
+            '<td style="padding:4px" class="txt">The house was built in 1980.</td>'
+            '<td style="padding:4px"><input type="number" value="1980" style="width:80px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="I have attached plans from the house."></td>'
+            '<td style="padding:4px" class="txt">I have attached plans from the house.</td>'
+            '<td></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="I have attached photos from the house."></td>'
+            '<td style="padding:4px" class="txt">I have attached photos from the house.</td>'
+            '<td></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="I have attached energy bills."></td>'
+            '<td style="padding:4px" class="txt">I have attached energy bills.</td>'
+            '<td></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="I have attached the actual energy certificate."></td>'
+            '<td style="padding:4px" class="txt">I have attached the actual energy certificate.</td>'
+            '<td></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="A thermal improvement is planned. Proposal attached."></td>'
+            '<td style="padding:4px" class="txt">A thermal improvement is planned. Proposal attached.</td>'
+            '<td></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="I have attached the future energy certificate after improvement."></td>'
+            '<td style="padding:4px" class="txt">I have attached the future energy certificate after improvement.</td>'
+            '<td></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="I have photos from the heaters."></td>'
+            '<td style="padding:4px" class="txt">I have photos from the heaters.</td>'
+            '<td></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="It is with floor heating."></td>'
+            '<td style="padding:4px" class="txt">It is with floor heating.</td>'
+            '<td></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="The space between each floor heating pipe is {n} cm."></td>'
+            '<td style="padding:4px" class="txt">The space between each floor heating pipe is 10 cm.</td>'
+            '<td style="padding:4px"><input type="number" value="10" style="width:70px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="It is a special floor heating system for low flow temperature."></td>'
+            '<td style="padding:4px" class="txt">It is a special floor heating system for low flow temperature.</td>'
+            '<td></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="There is air ventilation with heat recovery. Efficiency {n} %."></td>'
+            '<td style="padding:4px" class="txt">There is air ventilation with heat recovery. Efficiency 90 %.</td>'
+            '<td style="padding:4px"><input type="number" value="90" style="width:70px"></td></tr>'
+            '</table>'
+            '<script>'
+            'function updateBld(){'
+            '  var ta=document.getElementById("q");'
+            '  if(!ta)return;'
+            '  var base=ta.getAttribute("data-base")||"";'
+            '  var parts=base.split("I want to estimate the slope of the heat curve.");'
+            '  var head=parts[0]||"";'
+            '  var tail=parts.length>1?("I want to estimate the slope of the heat curve."+parts[1]):"";'
+            '  var first=[];'
+            '  var second=[];'
+            '  var rows=document.querySelectorAll("#bld-table tr");'
+            '  var n=0;'
+            '  for(var i=0;i<rows.length;i++){'
+            '    var cb=rows[i].querySelector("input[type=checkbox]");'
+            '    if(!cb)continue;'
+            '    var num=rows[i].querySelector("input[type=number]");'
+            '    var tpl=cb.getAttribute("data-tpl")||"";'
+            '    var val=num?num.value:"";'
+            '    var sentence=tpl.replace("{n}", val);'
+            '    var txtCell=rows[i].querySelector(".txt");'
+            '    if(txtCell)txtCell.textContent=sentence;'
+            '    if(cb.checked){'
+            '      if(n<7)first.push(sentence);'
+            '      else second.push(sentence);'
+            '    }'
+            '    n++;'
+            '  }'
+            '  var lines=[];'
+            '  lines.push(head.trim());'
+            '  if(first.length){ lines.push(""); lines.push.apply(lines, first); }'
+            '  lines.push("");'
+            '  lines.push(tail.trim());'
+            '  if(second.length){ lines.push(""); lines.push.apply(lines, second); }'
+            '  ta.value=lines.join("\\n");'
+            '}'
+            'document.addEventListener("DOMContentLoaded",function(){'
+            '  var ta=document.getElementById("q");'
+            '  if(ta)ta.setAttribute("data-base", ta.value);'
+            '  var inputs=document.querySelectorAll("#bld-table input");'
+            '  for(var i=0;i<inputs.length;i++){'
+            '    inputs[i].addEventListener("change",updateBld);'
+            '    inputs[i].addEventListener("input",updateBld);'
+            '  }'
+            '  updateBld();'
+            '});'
+            '</script>'
+        )
+    elif theme == "Demand – DHW":
+        prefilled = "Estimate the daily DHW consumption in liters."
+        extra_html = (
+            '<table id="dhw-table" style="margin-top:12px;border-collapse:collapse;width:100%">'
+            '<tr style="border-bottom:2px solid #1d3557"><th style="text-align:left;padding:6px">Mark</th>'
+            '<th style="text-align:left;padding:6px">Text</th><th style="text-align:left;padding:6px">Value</th></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="There will be {n} people"></td>'
+            '<td style="padding:4px" class="txt">There will be 2 people</td>'
+            '<td style="padding:4px"><input type="number" value="2" style="width:70px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="They take in average every {n} days a shower"></td>'
+            '<td style="padding:4px" class="txt">They take in average every 2 days a shower</td>'
+            '<td style="padding:4px"><input type="number" value="2" style="width:70px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="They take in average every {n} days a full bath"></td>'
+            '<td style="padding:4px" class="txt">They take in average every 7 days a full bath</td>'
+            '<td style="padding:4px"><input type="number" value="7" style="width:70px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="The shower used {n} liters per minute"></td>'
+            '<td style="padding:4px" class="txt">The shower used 10 liters per minute</td>'
+            '<td style="padding:4px"><input type="number" value="10" style="width:70px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="There is a washing machine with a hot water connection"></td>'
+            '<td style="padding:4px" class="txt">There is a washing machine with a hot water connection</td>'
+            '<td style="padding:4px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="There is a dishwasher with a hot water connection"></td>'
+            '<td style="padding:4px" class="txt">There is a dishwasher with a hot water connection</td>'
+            '<td style="padding:4px"></td></tr>'
+            '</table>'
+            '<script>'
+            'function updateTextarea(){'
+            '  var ta=document.getElementById("q");'
+            '  if(!ta)return;'
+            '  var lines=["Estimate the daily DHW consumption in liters."];'
+            '  var rows=document.querySelectorAll("#dhw-table tr");'
+            '  for(var i=0;i<rows.length;i++){'
+            '    var cb=rows[i].querySelector("input[type=checkbox]");'
+            '    if(!cb||!cb.checked)continue;'
+            '    var num=rows[i].querySelector("input[type=number]");'
+            '    var tpl=cb.getAttribute("data-tpl")||""; var val=num?num.value:""; var sentence=tpl.replace("{n}", val); var txtCell=rows[i].querySelector(".txt"); if(txtCell)txtCell.textContent=sentence;'
+            '    if(cb.checked)lines.push(sentence);'
+            '  }'
+            '  ta.value=lines.join("\\n");'
+            '}'
+            'document.addEventListener("DOMContentLoaded",function(){'
+            '  var inputs=document.querySelectorAll("#dhw-table input");'
+            '  for(var i=0;i<inputs.length;i++){'
+            '    inputs[i].addEventListener("change",updateTextarea);'
+            '    inputs[i].addEventListener("input",updateTextarea);'
+            '  }'
+            '  updateTextarea();'
+            '});'
+            '</script>'
+        )
+    elif theme == "Estimate water pipe temperatures for this location":
+        # 2026-11-28 13:45 List current Q1–Q4 pipe values and ask if realistic
+        q1 = form_values.get("dhw_p1") or "?"
+        q2 = form_values.get("dhw_p2") or "?"
+        q3 = form_values.get("dhw_p3") or "?"
+        q4 = form_values.get("dhw_p4") or "?"
+        prefilled = f"""What out-of-the-water-pipe temperatures are to be expected at {loc}
+Please estimate the water temperature out of the pipe (°C) for each quarter of the year 
+(Q1 Jan–Mar, Q2 Apr–Jun, Q3 Jul–Sep, Q4 Oct–Dec) 
+for a typical household cold-water inlet at this location. 
+Give four numbers and an explanation.
+
+My current values are:
+Q1 {q1} °C
+Q2 {q2} °C
+Q3 {q3} °C
+Q4 {q4} °C
+Are these values realistic?"""
+    elif theme == "Estimate the values for a heat pump":
+        # 2026-12-02 12:42 List the 12 current values and ask for a datasheet fill
+        cop_keys = [("-10/35", "cop_-10_35", "kw_-10_35"),
+                    ("-10/50", "cop_-10_50", "kw_-10_50"),
+                    ("0/35", "cop_0_35", "kw_0_35"),
+                    ("0/50", "cop_0_50", "kw_0_50"),
+                    ("10/35", "cop_10_35", "kw_10_35"),
+                    ("10/50", "cop_10_50", "kw_10_50")]
+        rows = []
+        for label, ck, kk in cop_keys:
+            cv = form_values.get(ck) or "?"
+            kv = form_values.get(kk) or "?"
+            rows.append(f"{label}: COP {cv}, kW {kv}")
+        listing = "\n".join(rows)
+        prefilled = f"""The simulation PEGE energy sim https://www.pege.org/energy-sim/
+requires 12 values for the heat pump:
+My current settings are:
+
+{listing}
+
+Propose how to fill these 12 values most realistically."""
+        extra_html = (
+            '<table id="hp-table" style="margin-top:12px;border-collapse:collapse;width:100%">'
+            '<tr style="border-bottom:2px solid #1d3557"><th style="text-align:left;padding:6px">Mark</th>'
+            '<th style="text-align:left;padding:6px">Text</th><th style="text-align:left;padding:6px">Value</th></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="We will have a heat pump with {n} kW heat output"></td>'
+            '<td style="padding:4px" class="txt">We will have a heat pump with 5 kW heat output</td>'
+            '<td style="padding:4px"><input type="number" value="5" style="width:70px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="Here is the datasheet of this heat pump."></td>'
+            '<td style="padding:4px" class="txt">Here is the datasheet of this heat pump.</td>'
+            '<td></td></tr>'
+            '</table>'
+            '<script>'
+            '(function(){'
+            'var ta=document.getElementById("q");'
+            'if(!ta)return;'
+            'var base=ta.value;'
+            'var NL=String.fromCharCode(10);'
+            'function upd(){'
+            'var rows=document.querySelectorAll("#hp-table tr");'
+            'var lines=[];'
+            'for(var i=1;i<rows.length;i++){'
+            'var cb=rows[i].querySelector("input[type=checkbox]");'
+            'var num=rows[i].querySelector("input[type=number]");'
+            'if(!cb)continue;'
+            'var tpl=cb.getAttribute("data-tpl")||"";'
+            'var val=num?num.value:"";'
+            'var sentence=tpl.replace("{n}",val);'
+            'var txtCell=rows[i].querySelector(".txt");'
+            'if(txtCell)txtCell.textContent=sentence;'
+            'if(cb.checked)lines.push(sentence);'
+            '}'
+            'var out=base.trim();'
+            'if(lines.length)out=out+NL+NL+lines.join(NL);'
+            'ta.value=out;'
+            '}'
+            'var inputs=document.querySelectorAll("#hp-table input");'
+            'for(var i=0;i<inputs.length;i++){'
+            'inputs[i].addEventListener("change",upd);'
+            'inputs[i].addEventListener("input",upd);'
+            '}'
+            'upd();'
+            '})();'
+            '</script>'
+        )
+    elif theme == "Does this place have peak demand grid fees?":
+        # 2026-11-28 00:26 User-supplied text for peak demand grid fees
+        # 2026-11-28 00:37 removed unmotivated "longitude" word
+        prefilled = f"""Does {loc} have peak demand grid fees?
+Are peak demand grid fees for this location announced or in discussion?
+What is the current grid fee model at this location?
+Is it possible to reduce or avoid certain fees by declaring "electricity delivery can be anytime switched off for some hours" or "electricity delivery can be anytime reduced to very few kW for some hours"."""
+    elif theme == "Estimate a spot market price model for this location":
+        # 2026-11-28 13:25 More line breaks; remove UTC; exclude peak grid fees; only model values
+        price_keys = [k for k in form_values if k.startswith("px_")]
+        current = []
+        for k in sorted(price_keys):
+            v = form_values.get(k)
+            if v not in (None, ""):
+                current.append(f"{k} = {v}")
+        current_txt = "\n".join(current) if current else "(no current values stored)"
+        # 2026-11-28 13:29 Explain the shortcuts used in the values list
+        prefilled = f"""Estimate a spot market price model at {loc}. 
+I need the price model for https://www.pege.org/energy-sim/ 
+This model needs prices for export electricity with all possible fees deducted;
+import electricity with all possible fees added. 
+
+Price model: high, medium and low hours.
+High: 06:00–09:00 and 17:00–20:00 winter time.
+Low: 09:00–15:00 winter time.
+Medium: the remaining hours.
+Clock is winter time. 
+Workday = Monday–Friday, weekend = Saturday–Sunday.
+Summer = April–September, winter = October–March.
+
+I have now the following Values: 
+The shortcuts used in the list below are:
+su = summer, wi = winter
+wd = workday, we = weekend
+imp = import, exp = export
+hi = high, mid = medium, lo = low
+
+{current_txt}"""
+    elif theme == "Where can I find the spot market prices of this location":
+        prefilled = f"""Location: {loc}
+
+Where can I find historical or current spot market electricity prices (day-ahead or similar) for this location?
+Name official exchanges, TSO websites, or reliable public data sources."""
+    elif theme == "Which vendors offer at this location spot market prices for import and export":
+        # 2026-11-28 00:48 User-supplied text for vendors theme
+        # Sum PV Wp from form entries
+        pv_wp = 0.0
+        for i in range(1, 26):
+            try:
+                w = float(str(form_values.get(f"wp{i}") or "0").replace(",", "."))
+                use = str(form_values.get(f"use{i}") or "1").lower() not in {"0", "off", "no", "false"}
+                if use and w > 0:
+                    pv_wp += w
+            except Exception:
+                pass
+        pv_kwp = pv_wp / 1000.0
+        batt = form_values.get("batt") or "?"
+        grid = form_values.get("grid") or "?"
+        prefilled = f"""Which vendors offers at {loc} spot market prices for import and export of electricity.
+Compare conditions of all vendors.
+Is there a fixed or variable fee for electricity imports?
+Is there a fixed or variable fee for electricity exports?
+Give an overview about grid fees at this location.
+It is about a system with {pv_kwp:.1f} kWp photovoltaics and with {batt} kWh batteries and a {grid} kW grid connection.
+For which vendors is a system of this size acceptable?
+Are there other vendors with other methods for dealing with electricity?
+Are there vendors who offer for this system size intraday market or other advanced markets?"""
+    elif theme == "Car charging":
+        # 2026-12-01 21:14 User text for car charging
+        dc = form_values.get("dc") or "?"
+        ac = form_values.get("ac") or "?"
+        lunch = form_values.get("lunch") or "?"
+        night = form_values.get("night") or "?"
+        prefilled = f"""I just try to find realistic values for car charging
+
+My current values for the simulation are
+DC charger kW {dc}
+Night AC charger kW {ac}
+Lunch 12–13 kWh DC {lunch}
+Night 20–07 kWh AC {night}
+
+The manual of PEGE energy sim https://www.pege.org/energy-sim/
+states lunch DC fast charging is special for taxi drivers."""
+        extra_html = (
+            '<table id="car-table" style="margin-top:12px;border-collapse:collapse;width:100%">'
+            '<tr style="border-bottom:2px solid #1d3557"><th style="text-align:left;padding:6px">Mark</th>'
+            '<th style="text-align:left;padding:6px">Text</th><th style="text-align:left;padding:6px">Value</th></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="The electric car is driven {n} km per year"></td>'
+            '<td style="padding:4px" class="txt">The electric car is driven 18000 km per year</td>'
+            '<td style="padding:4px"><input type="number" value="18000" style="width:90px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="The consumption is {n} kWh/100 km"></td>'
+            '<td style="padding:4px" class="txt">The consumption is 16 kWh/100 km</td>'
+            '<td style="padding:4px"><input type="number" value="16" style="width:70px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="It is {n}% charged at home."></td>'
+            '<td style="padding:4px" class="txt">It is 80% charged at home.</td>'
+            '<td style="padding:4px"><input type="number" value="80" style="width:60px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="The second electric car is driven {n} km per year"></td>'
+            '<td style="padding:4px" class="txt">The second electric car is driven 12000 km per year</td>'
+            '<td style="padding:4px"><input type="number" value="12000" style="width:90px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="The consumption is {n} kWh/100 km"></td>'
+            '<td style="padding:4px" class="txt">The consumption is 16 kWh/100 km</td>'
+            '<td style="padding:4px"><input type="number" value="16" style="width:70px"></td></tr>'
+            '<tr><td style="padding:4px"><input type="checkbox" data-tpl="It is {n}% charged at home."></td>'
+            '<td style="padding:4px" class="txt">It is 90% charged at home.</td>'
+            '<td style="padding:4px"><input type="number" value="90" style="width:60px"></td></tr>'
+            '</table>'
+            '<script>'
+            '(function(){'
+            'var ta=document.getElementById("q");'
+            'if(!ta)return;'
+            'var base=ta.value;'
+            'var NL=String.fromCharCode(10);'
+            'function updateCar(){'
+            'var rows=document.querySelectorAll("#car-table tr");'
+            'var lines=[];'
+            'for(var i=1;i<rows.length;i++){'
+            'var cb=rows[i].querySelector("input[type=checkbox]");'
+            'var num=rows[i].querySelector("input[type=number]");'
+            'if(!cb)continue;'
+            'var tpl=cb.getAttribute("data-tpl")||"";'
+            'var val=num?num.value:"";'
+            'var sentence=tpl.replace("{n}",val);'
+            'var txtCell=rows[i].querySelector(".txt");'
+            'if(txtCell)txtCell.textContent=sentence;'
+            'if(cb.checked)lines.push(sentence);'
+            '}'
+            'var out=base.trim();'
+            'if(lines.length)out=out+NL+NL+lines.join(NL);'
+            'ta.value=out;'
+            '}'
+            'var inputs=document.querySelectorAll("#car-table input");'
+            'for(var i=0;i<inputs.length;i++){'
+            'inputs[i].addEventListener("change",updateCar);'
+            'inputs[i].addEventListener("input",updateCar);'
+            '}'
+            'updateCar();'
+            '})();'
+            '</script>'
+        )
+    elif theme == "Photovoltaic fields price estimates":
+        # 2026-12-02 14:00 Price estimates for PV installations
+        prefilled = f"""I plan photovoltaics at {loc}
+
+I need price estimates for:
+material only
+minimal professional help
+only installed by professionals"""
+        items = [
+            ("[N] kWp will be installed on a roof in less than 3 m height", True),
+            ("[N] kWp will be installed on a roof in more than 3 m height", True),
+            ("[N] kWp will be installed in facades in 0..3 m height", True),
+            ("[N] kWp will be installed in facades in 3..6 m height", True),
+            ("[N] kWp will be installed in facades in 6..10 m height", True),
+            ("[N] kWp will be installed in facades in above 10 m height", True),
+            ("[N] kWp will be installed as a terrace railing in less than 3 m height", True),
+            ("[N] kWp will be installed on a terrace railing in more than 3 m height", True),
+            ("[N] kWp will be installed as a bifacial garden fence", True),
+            ("The installation is on a well-prepared new object designed for photovoltaics.", False),
+            ("The installation is on an old object.", False),
+        ]
+        rows = ['<table id="pv-table" style="margin-top:12px;border-collapse:collapse;width:100%">',
+                '<tr style="border-bottom:2px solid #1d3557"><th style="text-align:left;padding:6px;width:5%">Mark</th>'
+                '<th style="text-align:left;padding:6px;white-space:nowrap">Text</th><th style="text-align:left;padding:6px;width:90px">Value</th></tr>']
+        for label, has_n in items:
+            tpl = label.replace("[N]", "{n}")
+            num = '<td style="padding:4px"><input type="number" value="0" style="width:70px"></td>' if has_n else '<td></td>'
+            rows.append(
+                f'<tr><td style="padding:4px"><input type="checkbox" data-tpl="{tpl}"></td>'
+                f'<td style="padding:4px;white-space:nowrap" class="txt">{label.replace("[N]", "0")}</td>{num}</tr>'
+            )
+        rows.append('</table>')
+        rows.append(
+            '<script>'
+            '(function(){'
+            'var ta=document.getElementById("q");'
+            'if(!ta)return;'
+            'var base=ta.value;'
+            'var NL=String.fromCharCode(10);'
+            'function upd(){'
+            'var rs=document.querySelectorAll("#pv-table tr");'
+            'var lines=[];'
+            'for(var i=1;i<rs.length;i++){'
+            'var cb=rs[i].querySelector("input[type=checkbox]");'
+            'var num=rs[i].querySelector("input[type=number]");'
+            'if(!cb)continue;'
+            'var tpl=cb.getAttribute("data-tpl")||"";'
+            'var val=num?num.value:"";'
+            'var sentence=tpl.replace("{n}",val);'
+            'var txtCell=rs[i].querySelector(".txt");'
+            'if(txtCell)txtCell.textContent=sentence;'
+            'if(cb.checked)lines.push(sentence);'
+            '}'
+            'var out=base.trim();'
+            'if(lines.length)out=out+NL+NL+lines.join(NL);'
+            'ta.value=out;'
+            '}'
+            'var inputs=document.querySelectorAll("#pv-table input");'
+            'for(var i=0;i<inputs.length;i++){'
+            'inputs[i].addEventListener("change",upd);'
+            'inputs[i].addEventListener("input",upd);'
+            '}'
+            'upd();'
+            '})();'
+            '</script>'
+        )
+        extra_html = "".join(rows)
+    # other themes keep a short starter sentence
+    elif theme in ("Demand – heat pump map",):
+        prefilled = f"Help me understand and fill the fields for: {theme}.\nLocation: {loc}"
+    # other themes keep their previous simple text for now
+    body = _ai_select(theme) + """
+<hr style="margin:20px 0">
+<h2>""" + html.escape(theme) + """</h2>
+<textarea id="q" style="width:100%;height:220px;font-family:ui-monospace,Consolas,monospace">""" + html.escape(prefilled) + """</textarea>
+""" + extra_html + """
+<br>
+<button type="button" onclick="navigator.clipboard.writeText(document.getElementById('q').value).then(()=>{const d=document.createElement('div');d.style.cssText='position:fixed;top:20px;left:50%;transform:translateX(-50%);background:#1d3557;color:white;padding:12px 24px;border-radius:8px;z-index:9999;font-size:16px';d.textContent='Copied to clipboard';document.body.appendChild(d);setTimeout(()=>d.remove(),1800)})">Copy text to clipboard</button>
+"""
+    from pege_energy_sim_project_finance import page_shell
+    return page_shell("AI help", body).decode("utf-8")
 

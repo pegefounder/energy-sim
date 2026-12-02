@@ -1,4 +1,10 @@
-"""Compare communities."""
+"""
+PEGE energy sim – Compare communities
+GPL 3
+
+Stub page for comparing two community simulations.
+"""
+
 
 def compare_communities_html() -> str:
     return """

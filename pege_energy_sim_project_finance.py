@@ -1,5 +1,18 @@
 #!/usr/bin/env python3
-"""Project finance pages and storage."""
+"""
+PEGE energy sim – Project finance
+GPL 3
+
+Pages: General, Baseline, A–E, Simulate, PDF creation.
+
+Progress box (PDF creation) shows:
+  building pages
+  creating 7z / zip
+  finished
+
+Naming: project-finance/{project}/{stamp} - {simname}.json
+"""
+
 
 from __future__ import annotations
 
@@ -1145,6 +1158,7 @@ async function saveField(el) {
 
 
 
+# Run one finance scenario (variant + stress). Used by the Simulate page and by PDF creation.
 def pf_simulate(variant: str, stress: str) -> dict:
     """Calculate 40 years of project finance. Returns monthly data for charts.
     Energy figures come from the linked simulation sidecar when available.
@@ -2063,6 +2077,7 @@ def page_shell(title: str, body: str) -> bytes:
 
 PDF_PROGRESS: list = []
 
+# Build the landscape PDF. progress() messages appear in the black progress box.
 def pf_build_pdf(progress=None) -> str | None:
     """Build the project-finance PDF. progress is an optional callback(msg)."""
     import matplotlib

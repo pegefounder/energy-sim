@@ -1,5 +1,30 @@
 #!/usr/bin/env python3
-"""Compare two house simulations."""
+"""
+PEGE energy sim – Compare two house simulations
+GPL 3
+
+2026-10-26	Module reconstructed after demand.py / report.pl redistribution
+2026-10-27	Heat-pump COP and kW maps listed in configuration table
+2026-11-01	Naming convention: compares/{object} {stamp} - {simname} - {location} vs …
+
+Produces a comparison PDF of two house simulations.
+
+The progress box shows:
+  Difference page 1, 2, …
+  Chapter <title>   (for every statistics chapter)
+  Wrote <filename>
+
+Structure of the PDF:
+  1. Pages that list only the parameters that differ (A vs B).
+  2. One or more pages per statistics chapter (Energy in kWh, Heat pump, Battery, …).
+     Each chapter shows A, B and B−A side by side.
+     Cells are coloured light green when the change is better,
+     light red when the change is worse.
+
+Better / worse rule:
+  Higher export or higher balance is better.
+  Higher import, peak fee, house use, waste or battery cycles is worse.
+"""
 
 from __future__ import annotations
 
@@ -15,6 +40,8 @@ from pege_energy_sim_common import data_root
 from pege_energy_sim_common import _t, _fmt
 
 def _load_sidecar(path: Path) -> dict:
+	# Load the JSON that belongs to a simulation.
+	# Accepts either a .json path or a .pdf path (looks for the sibling .json).
     path = Path(path)
     if path.suffix.lower() == ".json":
         return json.loads(path.read_text(encoding="utf-8"))
@@ -25,6 +52,9 @@ def _load_sidecar(path: Path) -> dict:
 
 
 def _cfg_rows(data: dict) -> list[tuple[str, str]]:
+	# Build the flat list of configuration rows used on the “what differs” pages.
+	# Contains object, location, every PV array, demand parameters
+	# and the heat-pump COP / kW maps.
     fv = data.get("form_values") or {}
     rows = [
         (_t("Object"), str(data.get("object") or fv.get("object") or "")),
@@ -72,6 +102,7 @@ def _cfg_rows(data: dict) -> list[tuple[str, str]]:
 
 
 def _diff_better(title: str, diff: float):
+	# Return True if the difference (B − A) is better, False if worse, None if negligible.
     if abs(diff) < 0.05:
         return None
     t = title.lower()
@@ -81,6 +112,11 @@ def _diff_better(title: str, diff: float):
 
 def compare_reports(pdf_a: Path, pdf_b: Path, out: Path | None = None,
                     label_a: str = "A", label_b: str = "B", log=None) -> Path:
+    # Main entry point.
+    # Progress messages (shown in the black progress box):
+    #   “Difference page N”
+    #   “Chapter <title>”
+    #   “Wrote <path>”
     """Write a compare PDF: differences first, then each statistics chapter.
 
     Difference is B − A. Light green when that change is better, light red
@@ -109,7 +145,9 @@ def compare_reports(pdf_a: Path, pdf_b: Path, out: Path | None = None,
     with PdfPages(out) as pdf:
         diffs = [(k, ma.get(k, "—"), mb.get(k, "—")) for k in keys if str(ma.get(k, "—")) != str(mb.get(k, "—"))]
         same = [k for k in keys if str(ma.get(k, "—")) == str(mb.get(k, "—"))]
-        # Page 1+: only what differs, wrapped, so the columns stay readable.
+        # ------------------------------------------------------------------
+        # Pages that show only the parameters that differ
+        # ------------------------------------------------------------------
         chunk = diffs or [("—", "No differences", "No differences")]
         step = 12
         for i in range(0, len(chunk), step):

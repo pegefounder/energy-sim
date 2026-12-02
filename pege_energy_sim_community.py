@@ -1,4 +1,11 @@
-"""Community simulation."""
+"""
+PEGE energy sim – Community page
+GPL 3
+
+Stub page for future community simulation (DC bus, shared storage, power-to-X).
+Currently only the form skeleton is shown.
+"""
+
 
 def community_html() -> str:
     return """

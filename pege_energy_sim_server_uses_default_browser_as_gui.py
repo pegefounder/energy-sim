@@ -1,25 +1,15 @@
 #!/usr/bin/env python3
 """
-PEGE energy sim — local form server. Open source.
-Copyright (c) 2026 Roland Mösl founder@pege.org
-Licensed under the GNU General Public License v3.0. See LICENSE.
+PEGE energy sim – local server (default browser is the GUI)
+GPL 3
 
-The default browser is the GUI. The form posts back here; this process
-runs the simulation and streams the log.
+Starts a localhost HTTP server and opens the system browser.
+All menus (object house, compare, project finance, files, about)
+are served from here.
 
-https://github.com/pegefounder/energy-sim
-https://www.pege.org/energy-sim/
-
-Local server, same idea as a Perl server.pl:
-
-  python pvgis_server.py
-
-starts a localhost HTTP server and opens the system default browser.
-Works on Linux and Windows. The form posts every field back here.
-The server runs pvgis_multi_pv.build_report() and streams the log.
-
-Stop with Ctrl+C in the terminal.
+Stop with Ctrl+C.
 """
+
 
 from __future__ import annotations
 
@@ -634,6 +624,7 @@ def load_favicon() -> bytes:
     return b""
 
 
+# Handles every HTTP request from the browser GUI.
 class Handler(BaseHTTPRequestHandler):
     server_version = "PVGISServer/1.0"
 
@@ -808,6 +799,64 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+            return
+        if parsed.path == "/ai-help":
+            from pege_energy_sim_object_house import ai_help_html, ai_help_theme_html
+            qs = parse_qs(parsed.query)
+            theme = (qs.get("theme") or [""])[0]
+            if theme:
+                vals = dict(FORM_STATE) if "FORM_STATE" in globals() else {}
+                self._send(200, ai_help_theme_html(theme, vals).encode("utf-8"))
+            else:
+                self._send(200, ai_help_html().encode("utf-8"))
+            return
+        if parsed.path == "/ai-help/clipboard":
+            qs = parse_qs(parsed.query)
+            question = (qs.get("q") or [""])[0]
+            # collect current form values
+            vals = {}
+            try:
+                vals = dict(FORM_STATE) if "FORM_STATE" in globals() else {}
+            except Exception:
+                vals = {}
+            # basic descriptions (extend later)
+            DESC = {
+                "name": "Name of the house object",
+                "simname": "Name of this simulation",
+                "lat": "Latitude of the location",
+                "lon": "Longitude of the location",
+                "location": "Location name",
+                "system_loss": "System loss in percent",
+                "heat_pump_cop": "Heat pump COP",
+                "heat_curve_slope": "Heat curve slope",
+            }
+            lines = []
+            lines.append("I am just using https://pege.org/energy-sim/")
+            lines.append('I have questions regarding the form at the menu "Object house".')
+            lines.append("The manual for this software is at https://github.com/pege/pege-energy-sim")
+            lines.append("The relevant source text is https://github.com/pege/pege-energy-sim/blob/main/pege_energy_sim_object_house.py")
+            lines.append("")
+            lines.append("Question: " + question.strip())
+            lines.append("")
+            lines.append("What I have filled in on the form:")
+            for k, v in sorted(vals.items()):
+                if not str(v).strip():
+                    continue
+                desc = DESC.get(k, "")
+                if desc:
+                    lines.append(f"{k} = {v} = \"{desc}\"")
+                else:
+                    lines.append(f"{k} = {v}")
+            body = "\n".join(lines).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed.path == "/ai-help/send":
+            # handled in do_POST
+            self.send_error(405)
             return
         if parsed.path == "/project-finance":
             pf_ensure_loaded()
@@ -1137,13 +1186,19 @@ class Handler(BaseHTTPRequestHandler):
             vals = sidecar_to_form_values(data) or {}
             # Prefer top-level sidecar location (reliable) over form_values
             # which may contain stale data from earlier state bugs.
-            if data.get("name"):
-                vals["name"] = str(data["name"])
+            # 2026-12-01 09:49 Also restore object, simname and the other
+            # top-level fields so a JSON without form_values still opens.
+            for key in ("name", "object", "simname", "startyear", "endyear",
+                        "loss", "raddatabase", "outdir"):
+                if data.get(key) not in (None, ""):
+                    vals[key] = str(data[key])
             if data.get("lat") is not None:
                 vals["lat"] = str(data["lat"])
             if data.get("lon") is not None:
                 vals["lon"] = str(data["lon"])
-            print(f"LOAD vals: name={vals.get('name')}, lat={vals.get('lat')}")
+            if "usehorizon" in data:
+                vals["usehorizon"] = "1" if data["usehorizon"] else "0"
+            print(f"LOAD vals: name={vals.get('name')}, lat={vals.get('lat')}, object={vals.get('object')}, simname={vals.get('simname')}")
             if data.get("demand"):
                 vals.update(demand_to_form_values(data["demand"]))
             vals = {str(k): "" if v is None else str(v) for k, v in vals.items()}
@@ -1697,6 +1752,10 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"  cannot read {exc}")
                 continue
             fv = old_data.get("form_values") or {}
+            # 2026-12-01 09:39 If form_values is missing, recover simname and arrays
+            # from the top-level sidecar so the name and PV are not lost.
+            if not fv.get("simname") and old_data.get("simname"):
+                fv["simname"] = str(old_data["simname"])
             # Rebuild a minimal job from the stored form values and re-run.
             from pege_energy_sim_common import build_report
             try:
@@ -1749,6 +1808,22 @@ class Handler(BaseHTTPRequestHandler):
                     elif bifacial:
                         bifaciality = 0.80
                     pv_list.append((label or f"PV {i}", slope, azimuth, watts, wall_d, wall_h, bifacial, bifaciality))
+                # 2026-12-01 09:39 Fall back to top-level arrays when form_values has no PV rows
+                if not pv_list and old_data.get("arrays"):
+                    for a in old_data["arrays"]:
+                        try:
+                            pv_list.append((
+                                a.get("label") or "PV",
+                                float(a.get("slope") or 0),
+                                float(a.get("azimuth") or 0),
+                                float(a.get("wp") or 0),
+                                a.get("wall_d"),
+                                a.get("wall_h"),
+                                bool(a.get("bifacial")),
+                                a.get("bifaciality"),
+                            ))
+                        except (TypeError, ValueError):
+                            continue
                 # Prefer top-level sidecar fields (reliable) over form_values
                 # (which may contain stale data from earlier state bugs).
                 name = old_data.get("name") or fv.get("name") or ""
@@ -1771,7 +1846,11 @@ class Handler(BaseHTTPRequestHandler):
                     form_values=fv,
                     result_folder=folder,
                     object_name=old_data.get("object") or folder_name,
-                    demand=parse_demand_fields(fv) if fv else old_data.get("demand"),
+                    # 2026-12-01 12:23 Prefer the stored demand. Only parse form_values
+                    # when it actually contains the demand fields; otherwise the
+                    # defaults (8000 W, 160 kWh) would overwrite the real values.
+                    demand=(parse_demand_fields(fv) if fv.get("qw") or fv.get("batt")
+                            else old_data.get("demand")),
                 )
             except Exception as exc:
                 log(f"  run failed: {exc}")
@@ -1863,6 +1942,45 @@ class Handler(BaseHTTPRequestHandler):
                 plt.close(fig)
 
     def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/ai-help/send":
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            body = self.rfile.read(length)
+            question = "(no question found)"
+            filename = "none"
+            try:
+                ctype = self.headers.get("Content-Type", "")
+                if "boundary=" in ctype:
+                    boundary = ctype.split("boundary=")[-1].strip().encode()
+                    parts = body.split(b"--" + boundary)
+                    for part in parts:
+                        if b'name="question"' in part:
+                            q = part.split(b"\r\n\r\n", 1)
+                            if len(q) > 1:
+                                question = q[1].split(b"\r\n--")[0].decode("utf-8", errors="replace").strip()
+                        if b'filename="' in part:
+                            fn = part.split(b'filename="')[-1].split(b'"')[0].decode()
+                            if fn:
+                                filename = fn
+            except Exception as e:
+                question = "(parse error: " + str(e) + ")"
+            settings_text = "(settings.json not found)"
+            try:
+                sp = HERE / "settings.json"
+                if sp.exists():
+                    settings_text = sp.read_text(encoding="utf-8")
+            except Exception:
+                pass
+            msg = "Question:\n" + question + "\n\nFile: " + filename + "\n\n----- settings.json -----\n" + settings_text + "\n\nCopy everything above and continue here with Grok."
+            result_html = """<!DOCTYPE html><html><head><title>AI help result</title>
+<style>body{font-family:system-ui;margin:20px;max-width:900px;} pre{background:#f8f9fa;padding:12px;border-radius:4px;white-space:pre-wrap;}</style>
+</head><body>
+<h1>AI help – result</h1>
+<pre>""" + msg + """</pre>
+<p><a href="/ai-help">Back to AI help</a> &nbsp; <a href="/">Back to form</a></p>
+</body></html>"""
+            self._send(200, result_html.encode("utf-8"))
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/api/state":
             length = int(self.headers.get("Content-Length", "0") or 0)
@@ -2011,53 +2129,133 @@ class Handler(BaseHTTPRequestHandler):
             lat = job.get("lat") or ""
             lon = job.get("lon") or ""
             locpart = f" - {loc} - {lat} - {lon}" if loc else ""
+            # 2026-11-30 00:34 Use the known loaded file; no glob guessing.
+            last_path = FORM_STATE.get("_last_loaded") or ""
             if mode == "new":
                 stamp = datetime.now().strftime("%Y-%m-%d %H%M")
                 json_path = ofolder / f"{stamp} - {simname}{locpart}.json"
             else:
-                candidates = list(ofolder.glob(f"* {simname}*.json"))
-                json_path = candidates[0] if candidates else ofolder / f"{datetime.now().strftime('%Y-%m-%d %H%M')} - {simname}{locpart}.json"
+                if last_path and Path(last_path).is_file():
+                    json_path = Path(last_path)
+                else:
+                    json_path = ofolder / f"{datetime.now().strftime('%Y-%m-%d %H%M')} - {simname}{locpart}.json"
             vals = job_to_form_values(job)
             remark_text = first(fields, "locremark")[:2000]
             if remark_text:
                 location_remark(job["lat"], job["lon"], cache_dir=data_root(), text=remark_text)
                 vals["locremark"] = remark_text
-            print(f"SAVE: slope1={vals.get('slope1')}")
+            # Build nested demand from the form (accepts old and __ names)
+            from pege_energy_sim_common import parse_demand_fields
+            demand = parse_demand_fields(fields)
+            # Changes against previous file (expand old demand if no form_values)
             old_vals = {}
-            last_path = FORM_STATE.get("_last_loaded")
-            if not last_path:
-                loc = job.get("name") or ""
-                pattern = f"* {simname}*{loc}*.json" if loc else f"* {simname}*.json"
-                existing = sorted(ofolder.glob(pattern), key=lambda p: p.stat().st_mtime)
-                if existing:
-                    last_path = str(existing[-1])
-            print(f"COMPARE: last_path={last_path}")
-            compare_path = Path(last_path) if last_path else json_path
-            print(f"COMPARE: compare_path={compare_path}, exists={compare_path.exists()}")
+            # 2026-12-01 13:44 Compare against the loaded file, not the new empty one.
+            compare_path = Path(last_path) if last_path and Path(last_path).is_file() else json_path
             if compare_path.exists():
                 try:
                     old_data = json.loads(compare_path.read_text(encoding="utf-8"))
-                    print(f"COMPARE: keys={list(old_data.keys())[:5]}")
-                    old_vals = old_data.get("form_values", {})
-                    print(f"COMPARE: old_vals count={len(old_vals)}")
-                    print(f"COMPARE: old slope1={old_vals.get('slope1')}")
-                except Exception as e:
-                    print(f"COMPARE: error={e}")
+                    old_vals = old_data.get("form_values") or {}
+                    if not old_vals and old_data.get("demand"):
+                        old_vals = demand_to_form_values(old_data["demand"])
+                    # 2026-12-01 13:50 Also take top-level fields so name, lat,
+                    # years, simname, locremark etc. are not shown as new.
+                    for key in ("name", "object", "simname", "startyear", "endyear",
+                                "loss", "raddatabase", "outdir", "locremark"):
+                        if old_data.get(key) not in (None, "") and not old_vals.get(key):
+                            old_vals[key] = str(old_data[key])
+                    if old_data.get("lat") is not None and not old_vals.get("lat"):
+                        old_vals["lat"] = str(old_data["lat"])
+                    if old_data.get("lon") is not None and not old_vals.get("lon"):
+                        old_vals["lon"] = str(old_data["lon"])
+                    if "usehorizon" in old_data and not old_vals.get("usehorizon"):
+                        old_vals["usehorizon"] = "1" if old_data["usehorizon"] else "0"
+                    # 2026-12-01 14:19 Expand stored arrays into form fields
+                    # so PV rows are compared, not shown as new.
+                    for i, a in enumerate(old_data.get("arrays") or [], 1):
+                        if not isinstance(a, dict):
+                            continue
+                        if not old_vals.get(f"pvname{i}"):
+                            old_vals[f"pvname{i}"] = str(a.get("label") or "")
+                        if not old_vals.get(f"slope{i}"):
+                            old_vals[f"slope{i}"] = str(a.get("slope") or "")
+                        if not old_vals.get(f"az{i}"):
+                            old_vals[f"az{i}"] = str(a.get("azimuth") or "")
+                        if not old_vals.get(f"wp{i}"):
+                            old_vals[f"wp{i}"] = str(a.get("wp") or "")
+                        if not old_vals.get(f"dist{i}") and a.get("wall_d") is not None:
+                            old_vals[f"dist{i}"] = str(a.get("wall_d"))
+                        if not old_vals.get(f"height{i}") and a.get("wall_h") is not None:
+                            old_vals[f"height{i}"] = str(a.get("wall_h"))
+                        if not old_vals.get(f"bifacial{i}"):
+                            old_vals[f"bifacial{i}"] = "1" if a.get("bifacial") else "0"
+                        if not old_vals.get(f"use{i}"):
+                            old_vals[f"use{i}"] = "1"
+                except Exception:
                     pass
             changes = []
             for k, v in sorted(vals.items()):
+                # 2026-12-01 17:16 outdir is a path, never stored; skip it.
+                if k == "outdir":
+                    continue
+                # 2026-12-01 18:36 dhw_p1..p4 are the old names for dhw_pipe_c__0..3
+                if k in ("dhw_p1", "dhw_p2", "dhw_p3", "dhw_p4"):
+                    continue
                 old = str(old_vals.get(k, ""))
-                new = str(v)
-                if old != new and (old or new):
-                    changes.append((k, old, new))
-            sidecar = {
-                "object": job["object"],
-                "software_version": LOCAL_VERSION,
-                "name": job.get("name") or "",
-                "lat": job.get("lat") or "",
-                "lon": job.get("lon") or "",
-                "form_values": vals,
-            }
+                newv = str(v)
+                # Skip PV row fields that are empty in the old file and 0/empty in the new
+                # (default azimuth 0 is not a real change).
+                if k.startswith(("az", "slope", "wp", "dist", "height", "bifacial", "use", "pvname")) and not old:
+                    if newv in ("", "0", "0.0"):
+                        continue
+                if old != newv and (old or newv):
+                    changes.append((k, old, newv))
+            # 2026-12-01 10:31 Keep mode updates the existing file.
+            # New mode starts from a copy of the loaded file so the old
+            # outcome and other data are not lost.
+            # No form_values written (removed if an old file still had it).
+            source = None
+            if mode != "new" and json_path.is_file():
+                source = json_path
+            elif mode == "new" and last_path and Path(last_path).is_file():
+                source = Path(last_path)
+            if source is not None:
+                try:
+                    sidecar = json.loads(source.read_text(encoding="utf-8"))
+                except Exception:
+                    sidecar = {}
+            else:
+                sidecar = {}
+            sidecar["object"] = job["object"]
+            sidecar["software_version"] = LOCAL_VERSION
+            sidecar["name"] = job.get("name") or ""
+            sidecar["lat"] = job.get("lat") or ""
+            sidecar["lon"] = job.get("lon") or ""
+            sidecar["simname"] = simname
+            sidecar["demand"] = demand
+            if remark_text:
+                sidecar["locremark"] = remark_text
+            # 2026-12-01 10:17 Also store the PV arrays so a later rerun still has them.
+            arrays = []
+            for item in job.get("pv") or []:
+                if len(item) >= 4:
+                    label = item[0] if len(item) > 3 else "PV"
+                    # job pv tuples: (label, slope, az, wp, dist, height, bifacial, bifaciality, enabled)
+                    try:
+                        arrays.append({
+                            "label": str(item[0]),
+                            "slope": float(item[1]),
+                            "azimuth": float(item[2]),
+                            "wp": float(item[3]),
+                            "wall_d": None if len(item) < 5 or item[4] in (None, "") else int(item[4]),
+                            "wall_h": None if len(item) < 6 or item[5] in (None, "") else int(item[5]),
+                            "bifacial": bool(item[6]) if len(item) > 6 else False,
+                            "bifaciality": item[7] if len(item) > 7 else None,
+                        })
+                    except (TypeError, ValueError):
+                        continue
+            if arrays:
+                sidecar["arrays"] = arrays
+            sidecar.pop("form_values", None)
             json_path.write_text(json.dumps(sidecar, indent=2, ensure_ascii=False), encoding="utf-8")
             FORM_STATE.update(vals)
             FORM_STATE["_last_loaded"] = str(json_path)
@@ -2367,6 +2565,7 @@ def ensure_base_folders() -> None:
         path = root / name
         path.mkdir(parents=True, exist_ok=True)
 
+# Start the server and open the default browser.
 def main(argv: list[str] | None = None) -> int:
     ensure_base_folders()
     port = DEFAULT_PORT

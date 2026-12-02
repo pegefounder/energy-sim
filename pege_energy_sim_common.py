@@ -1,5 +1,19 @@
 #!/usr/bin/env python3
-"""Shared helpers for PEGE energy sim. Imported by the server and the menu modules."""
+"""
+PEGE energy sim – shared helpers
+GPL 3
+
+Imported by the server and all menu modules.
+Contains:
+  - path and naming helpers (objects/, project-finance/, compares/, locations/)
+  - JSON load/save helpers
+  - translation system (_t, languages/*.json)
+  - number formatting (_fmt)
+  - PVGIS download and hourly cache
+  - thermal and heat-pump calculations
+  - PDF page helpers used by object house and compare
+"""
+
 
 from __future__ import annotations
 
@@ -51,6 +65,7 @@ def parse_form(raw: str, content_type: str) -> dict:
     return out
 
 
+# Root folder that contains objects/, project-finance/, compares/, locations/.
 def data_root() -> Path:
     """Folder where the server was started."""
     return Path.cwd()
@@ -65,7 +80,7 @@ def first(fields: dict, key: str, default: str = "") -> str:
 
 HOST = "127.0.0.1"
 
-LOCAL_VERSION = "0.3"
+LOCAL_VERSION = "0.4"
 
 DEFAULT_PORT = 8765
 N_ROWS = 25
@@ -395,6 +410,7 @@ MONTH_LABELS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 
+# Translation lookup. Reads languages/<lang>.json. Falls back to English then to the key itself.
 def _t(text, lang=None):
     """Return the translation of text. Uses lang if given, else the current report language."""
     use = lang or _CURRENT_LANG
@@ -887,6 +903,7 @@ def parse_pvgis_csv(text: str) -> pd.DataFrame:
     return df
 
 
+# Fetch hourly PVGIS series and cache it under locations/.
 def download_hourly(
     lat: float,
     lon: float,
@@ -1003,10 +1020,16 @@ def scatter_page(
         y_max = math.ceil(float(np.nanmax(finite)) / y_unit_step) * y_unit_step
         if y_max <= y_min:
             y_max = y_min + y_unit_step
+        # protect against exploded ranges (bad pipe model etc.)
+        if abs(y_max - y_min) > 200:
+            y_min = max(y_min, -50)
+            y_max = min(y_max, 50)
         # small padding
         pad = y_unit_step
         ax.set_ylim(y_min - 0.15 * pad, y_max + 0.35 * pad)
         ticks = np.arange(y_min, y_max + 0.5 * y_unit_step, y_unit_step)
+        if len(ticks) > 40:
+            ticks = np.linspace(y_min, y_max, 11)
         ax.set_yticks(ticks)
     ax.yaxis.set_minor_locator(mticker.MultipleLocator(y_unit_step))
     ax.grid(True, which="major", axis="y", color="#bbbbbb", linewidth=0.6)
@@ -1505,6 +1528,18 @@ def scenario_pages(pdf, location_title, object_name, arrays, demand, db, startye
     ax.set_title(_t("Scenario — house, heat pump, battery") + "\n" + who + "    " + location_title, fontsize=13, pad=8, loc="left")
     caps = list(d.get("import_cap_kw") or [])
     pipes = list(d.get("dhw_pipe_c") or (8, 10, 12, 10))
+    # 2026-11-28 13:51 Warning if ground temperature differs >2 °C from average of quarterly pipe temperatures
+    pipe_avg = None
+    ground_warn = ""
+    try:
+        pipe_vals = [float(x) for x in pipes if x is not None]
+        if len(pipe_vals) >= 4:
+            pipe_avg = sum(pipe_vals[:4]) / 4.0
+            t_g = float(d.get("t_ground") or 0)
+            if abs(t_g - pipe_avg) > 2.0:
+                ground_warn = f"Warning: ground temperature {_fmt(t_g, 1)} °C differs by more than 2 °C from the average of the quarterly pipe temperatures ({_fmt(pipe_avg, 1)} °C)."
+    except Exception:
+        pass
     rows = [
         [_t("Building"), _t("Design out / in / heat"), f"{_fmt(d.get('t_out_design'), 1)} °C / {_fmt(d.get('t_in_design'), 1)} °C / {_fmt(d.get('q_design_w'), 0)} W"],
         ["", _t("Heat on / cool on / ground"), f"{_fmt(d.get('t_heat_on'), 1)} °C / {_fmt(d.get('t_cool_on'), 1)} °C / {_fmt(d.get('t_ground'), 1)} °C"],
@@ -1512,13 +1547,13 @@ def scenario_pages(pdf, location_title, object_name, arrays, demand, db, startye
         ["", _t("Thermal mass of the house"), f"{_fmt(d.get('thermal_mass_kwh_k', 25), 1)} kWh/K"],
         ["", _t("Household only"), f"{_fmt(d.get('house_kwh_day'), 1)} kWh/day"],
         [_t("DHW"), _t("Litres at 40 °C / tank"), f"{_fmt(d.get('dhw_liters_40'), 0)} L    tank {_fmt(d.get('dhw_tank_c'), 1)} °C    {d.get('dhw_from', 8)}–{d.get('dhw_to', 18)} h"],
-        ["", _t("Water out of the pipe Q1–Q4"), "  ".join(f"{_fmt(x, 0)} °C" for x in pipes)],
+        ["", _t("Water pipe"), " / ".join(f"{_fmt(x, 1)} °C" for x in (d.get("dhw_pipe_c") or (8, 10, 12, 10))) + "  (Q1–Q4)"],
         [_t("Heat pump"), _t("Source"), _t("air and ground") if str(d.get("hp_source", "both")) == "both" else str(d.get("hp_source", "air and ground"))],
         ["", _t("COP −10/0/10 @ 35 °C"), _cop(d, 35)],
         ["", _t("COP −10/0/10 @ 50 °C"), _cop(d, 50)],
         ["", _t("kW −10/0/10 @ 35 °C"), _kw(d, 35)],
         ["", _t("kW −10/0/10 @ 50 °C"), _kw(d, 50)],
-        [_t("Battery"), _t("kWh / C-rate / SOC min–max–start"), f"{_fmt(d.get('battery_kwh'), 1)} kWh    C {_fmt(d.get('c_rate', 0.5), 1)}    {_fmt(100*float(d.get('soc_min', 0.1)), 0)} / {_fmt(100*float(d.get('soc_max', 0.95)), 0)} / {_fmt(100*float(d.get('soc_start', 0.5)), 0)} %"],
+        [_t("Battery"), _t("kWh / C-rate / SOC min–max–start"), f"{_fmt(d.get('battery_kwh'), 1)} kWh    C {_fmt(d.get('c_rate', 0.5), 2)}    {_fmt(100*float(d.get('soc_min', 0.1)), 0)} / {_fmt(100*float(d.get('soc_max', 0.95)), 0)} / {_fmt(100*float(d.get('soc_start', 0.5)), 0)} %"],
         ["", _t("Nameplate"), str(d.get("nameplate") or "—")],
         ["", _t("Charge / discharge η"), f"{100*float(d.get('eta_charge', 0.95)):.0f} % / {100*float(d.get('eta_discharge', 0.9)):.0f} %"],
         [_t("Grid"), _t("Inverter / grid connection"), f"{_fmt(d.get('inverter_kw'), 1)} kW / {_fmt(d.get('grid_kw', d.get('export_kw', '')), 1)} kW"],
@@ -1539,7 +1574,9 @@ def scenario_pages(pdf, location_title, object_name, arrays, demand, db, startye
         elif rows[r - 1][0]:
             cell.set_facecolor("#eef3f8")
     fig.text(0.04, 0.03, _t("Clock is winter time UTC+1. Emergency import is an hour above the monthly kW cap."), fontsize=8)
-    fig.tight_layout(rect=(0.03, 0.06, 0.98, 0.94))
+    if ground_warn:
+        fig.text(0.04, 0.06, ground_warn, fontsize=8, color="#c0392b")
+    fig.tight_layout(rect=(0.03, 0.08, 0.98, 0.94))
     _save(pdf, fig)
     plt.close(fig)
 
@@ -1871,7 +1908,6 @@ def build_report(
 
     pv_labels = [g["header"] for g in groups]
 
-    location_title = f"{sanitize_name(name)}   {fmt_coord(lat)}, {fmt_coord(lon)}"
     stamp = datetime.now().strftime("%Y-%m-%d %H%M")
     loc = location_stem(name, lat, lon, cache_dir=Path(outdir))
     pdf_name = f"{stamp} - {loc}.pdf"
@@ -1880,6 +1916,11 @@ def build_report(
         simname = str(form_values.get("simname") or "").strip()
     if simname:
         pdf_name = f"{stamp} - {sanitize_name(simname)} - {loc}.pdf"
+    # 2026-12-01 11:04 Show the simulation name on every page title
+    if simname:
+        location_title = f"{sanitize_name(simname)}  —  {sanitize_name(name)}   {fmt_coord(lat)}, {fmt_coord(lon)}"
+    else:
+        location_title = f"{sanitize_name(name)}   {fmt_coord(lat)}, {fmt_coord(lon)}"
     if result_folder is not None:
         result_folder = Path(result_folder)
         result_folder.mkdir(parents=True, exist_ok=True)
@@ -1954,6 +1995,8 @@ def build_report(
             location_title=location_title,
             y_from_top=(0, 100),
         )
+        # 2026-11-30 01:07 Pipe profile estimation removed (was abandoned).
+
         scatter_page(
             pdf, daily["doy"].to_numpy(), daily["t_max"].to_numpy(),
             _t("Highest temperature of each day"),
@@ -1990,6 +2033,48 @@ def build_report(
             y_unit_step=1.0,
             location_title=location_title,
         )
+        # Water pipe temperature chart — 6 colors, ~4 years per color
+        pipe_info = getattr(log, "pipe_info", None) or globals().get("_last_pipe_info") or {}
+        if pipe_info.get("hourly_pipe_c") is not None:
+            pipe_series = pipe_info["hourly_pipe_c"]
+            daily_pipe = pipe_series.resample("D").mean()
+            doy_pipe = daily_pipe.index.dayofyear
+            years = daily_pipe.index.year
+            # 6 distinct colors; each color covers ~4 consecutive years
+            colors = ["#00695C", "#1565C0", "#6A1B9A", "#C62828", "#EF6C00", "#2E7D32"]
+            year_list = sorted(set(years))
+            color_map = {}
+            for i, y in enumerate(year_list):
+                color_map[y] = colors[(i // 4) % 6]
+            face_colors = [color_map.get(y, "#00695C") for y in years]
+            # draw with per-point colors
+            fig, ax = plt.subplots(figsize=(11.69, 8.27))
+            ax.scatter(
+                doy_pipe.to_numpy(), daily_pipe.to_numpy(),
+                c=face_colors, s=8, alpha=0.75, linewidths=0,
+            )
+            ax.set_title(_t(f"Water pipe temperature in {pipe_info.get('depth_m', 0.6):.1f} m depth") + "\n" + location_title, fontsize=13, pad=10)
+            ax.set_ylabel("°C", fontsize=11)
+            ax.set_xlim(1, 366)
+            ax.set_xticks(MONTH_STARTS)
+            ax.set_xticklabels([_t(m) for m in MONTH_LABELS])
+            ax.set_xlabel(_t("Day of year"), fontsize=11)
+            ax.grid(True, which="major", axis="both", color="#bbbbbb", linewidth=0.6)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            fig.tight_layout()
+            _save(pdf, fig)
+            plt.close(fig)
+        elif pipe_info.get("permafrost"):
+            scatter_page(
+                pdf, daily["doy"].to_numpy(), daily["t_mean"].to_numpy() * 0,
+                _t("Theoretical: Permafrost area, no normal water pipe possible"),
+                "°C",
+                face="#B71C1C",
+                edge="#EF9A9A",
+                y_unit_step=1.0,
+                location_title=location_title,
+            )
         table_pages(
             pdf, monthly, yearly, pv_labels, location_title, peak_info,
             title=_t("Monthly and yearly specific yield  (kWh/kWp = Wh/Wp)"),
@@ -2002,6 +2087,7 @@ def build_report(
             monthly_fmt="{:.1f}",
             yearly_fmt="{:.0f}",
         )
+        
         if demand:
             from pege_energy_sim_object_house import simulate  # local: add_demand_pages, outcome_tables, write_emergency_log, write_import_log
             log("Running demand simulation…")
@@ -2031,6 +2117,78 @@ def build_report(
         else:
             outcome = {}
 
+
+        # 2026-11-29 22:09 One page per year: yield (left) + temperatures (right)
+        # Same colors as the individual yield and temperature pages
+        years = sorted(daily["year"].unique())
+        for y in years:
+            sub = daily[daily["year"] == y]
+            if sub.empty:
+                continue
+            fig, ax1 = plt.subplots(figsize=(11.69, 8.27))
+            # Yield on left axis (dots + connecting line)
+            doy = sub["doy"].to_numpy()
+            yld = sub["wh_per_wp"].to_numpy()
+            ax1.plot(doy, yld, color="#E0B000", linewidth=1, alpha=0.6, zorder=2)
+            ax1.scatter(
+                doy, yld,
+                s=14, facecolors="#E0B000", edgecolors="#FFF4A3",
+                linewidths=0.45, alpha=0.78, zorder=3, label=_t("Yield"),
+            )
+            ax1.set_ylabel("Wh / Wp", fontsize=11, color="#E0B000")
+            ax1.tick_params(axis="y", labelcolor="#E0B000")
+            ax1.set_xlim(1, 366)
+            ax1.set_xticks(MONTH_STARTS)
+            ax1.set_xticklabels([_t(m) for m in MONTH_LABELS])
+            ax1.set_xlabel(_t("Day of year"), fontsize=11)
+            ax1.grid(True, which="major", axis="both", color="#bbbbbb", linewidth=0.6)
+            ax1.set_axisbelow(True)
+
+            # Temperatures on right axis (dots + connecting lines)
+            ax2 = ax1.twinx()
+            tmax = sub["t_max"].to_numpy()
+            tmean = sub["t_mean"].to_numpy()
+            tmin = sub["t_min"].to_numpy()
+            ax2.plot(doy, tmax, color="#C62828", linewidth=1, alpha=0.5, zorder=1)
+            ax2.plot(doy, tmean, color="#9E9E9E", linewidth=1, alpha=0.5, zorder=1)
+            ax2.plot(doy, tmin, color="#1565C0", linewidth=1, alpha=0.5, zorder=1)
+            ax2.scatter(
+                doy, tmax,
+                s=10, facecolors="#C62828", edgecolors="#EF9A9A",
+                linewidths=0.35, alpha=0.70, zorder=2, label=_t("Highest"),
+            )
+            ax2.scatter(
+                doy, tmean,
+                s=10, facecolors="#9E9E9E", edgecolors="#E0E0E0",
+                linewidths=0.35, alpha=0.70, zorder=2, label=_t("Medium"),
+            )
+            ax2.scatter(
+                doy, tmin,
+                s=10, facecolors="#1565C0", edgecolors="#90CAF9",
+                linewidths=0.35, alpha=0.70, zorder=2, label=_t("Lowest"),
+            )
+            ax2.set_ylabel("°C", fontsize=11, color="#555555")
+            ax2.tick_params(axis="y", labelcolor="#555555")
+
+            # Year in light grey, top left, ~20 mm high
+            fig.text(
+                0.03, 0.97, str(int(y)),
+                fontsize=56, color="#D0D0D0", ha="left", va="top",
+                fontweight="bold",
+            )
+            ax1.set_title(
+                _t("Yield and temperatures") + "\n" + location_title,
+                fontsize=13, pad=18,
+            )
+            # Simple legend
+            lines1, labels1 = ax1.get_legend_handles_labels()
+            lines2, labels2 = ax2.get_legend_handles_labels()
+            ax1.legend(lines1 + lines2, labels1 + labels2, loc="upper right", fontsize=8, framealpha=0.9)
+
+            fig.tight_layout(rect=(0.02, 0.02, 0.98, 0.92))
+            _save(pdf, fig)
+            plt.close(fig)
+
         d = pdf.infodict()
         d["Title"] = f"{object_name} - {simname} - {sanitize_name(name)}"
         d["Author"] = "PEGE energy sim - Roland Mösl - founder@pege.org - https://github.com/pegefounder/energy-sim - https://www.pege.org/energy-sim/"
@@ -2041,7 +2199,7 @@ def build_report(
     sidecar = {
         "software_version": LOCAL_VERSION,
         "pdf_language": lang,
-        "form_values": form_values or {},
+        # 2026-11-30 00:34 form_values no longer written; demand holds the values
         "reopen_url": reopen_url,
         "name": name,
         "lat": lat,
@@ -2254,6 +2412,13 @@ def write_emergency_log(path, hourly: pd.DataFrame) -> int:
         "Columns: YYYY-MM-DD HH:MM  WT  PV  load  SOC  import  cap  export  emerg  lunch_short",
         "",
     ]
+    # 2026-12-01 12:23 Cap the log so a run with many emergencies
+    # does not write hundreds of megabytes.
+    max_blocks = 500
+    if len(hits) > max_blocks:
+        lines.append(f"({len(hits)} emergency hours; only the first {max_blocks} are listed)")
+        lines.append("")
+        hits = hits[:max_blocks]
     for i in hits:
         start = max(0, i - 72)
         when = pd.Timestamp(hourly.at[i, "time"])
@@ -2454,12 +2619,16 @@ def _draw_stat_page(pdf, title, note, rows, location_title):
     cols = list(MONTHS) + ["All"]
     headers = [""] + cols
     body = []
+    # 2026-11-30 01:34 Charge C / Discharge C need 2 digits on both month and day rows
+    section = ""
     for rec in rows:
         line = [rec["title"]]
         title_l = (rec.get("title") or "").lower()
         is_head = rec.get("head") or (not title_l.startswith("  "))
-        is_c = "c" in title_l and ("charge" in title_l or "discharge" in title_l or "cycle" in title_l)
-        is_eur = "price" in title_l or "balance" in title_l or "fee" in title_l
+        if is_head:
+            section = title_l
+        is_c = ("charge c" in section or "discharge c" in section)
+        is_eur = "price" in title_l or "balance" in title_l or "fee" in title_l or "price" in section or "balance" in section
         is_month = "month" in title_l
         for c in cols:
             val = rec.get(c, "")
@@ -2984,10 +3153,7 @@ def demand_form_defaults() -> dict[str, str]:
         "flowmax": d["t_flow_max"],
         "dhw_l": d["dhw_liters_40"],
         "dhw_tank": d["dhw_tank_c"],
-        "dhw_p1": d["dhw_pipe_c"][0],
-        "dhw_p2": d["dhw_pipe_c"][1],
-        "dhw_p3": d["dhw_pipe_c"][2],
-        "dhw_p4": d["dhw_pipe_c"][3],
+        
         "house": d["house_kwh_day"],
         "tmass": d["thermal_mass_kwh_k"],
         "epvb": int(d.get("eta_pv_batt", 0.97) * 100),
@@ -3039,8 +3205,8 @@ def demand_form_html(values: dict | None = None) -> str:
     g = lambda n: _esc(base.get(n, ""))
     months = "".join(
         f"<div class='field tiny'><label>{m}</label>"
-        f"<input name='imp_{i}' value='{g(f'imp_{i}')}' inputmode='decimal'></div>"
-        for i, m in enumerate(MONTHS, 1)
+        f"<input name='import_cap_kw__{i}' value='{g(f'import_cap_kw__{i}') or g(f'imp_{i+1}')}' inputmode='decimal'></div>"
+        for i, m in enumerate(MONTHS)
     )
     hp_rows = []
     for src in (-10, 0, 10):
@@ -3055,7 +3221,7 @@ def demand_form_html(values: dict | None = None) -> str:
         )
     def px(key):
         return (
-            f"<input name='{key}' value='{g(key)}' inputmode='decimal'>"
+            f"<input name='prices__{key}' value='{g(f'prices__{key}') or g(key)}' inputmode='decimal'>"
         )
     def six(season, day, direction):
         return "".join(f"<td>{px(f'px_{season}_{day}_{direction}_{b}')}</td>" for b in ("hi", "mid", "lo"))
@@ -3130,23 +3296,24 @@ def demand_form_html(values: dict | None = None) -> str:
 
 <fieldset><legend>Demand — DHW</legend>
 <p class="hint">
-  Litres per day at 40 °C tap. Tank 40–65 °C. Water out of the pipe, per quarter.
+  Litres per day at 40 °C tap. Tank 40–65 °C.
   Example: 200 L at 40 °C, tank 60 °C, pipe 10 °C → 120 L from the tank
   (40 % pipe + 60 % tank). Produced 08:00–18:00 winter time.
   If the heat pump is already full with room heat, DHW is direct electric.
+  Quarterly pipe temperatures (°C) are entered by hand (Q1 Jan–Mar … Q4 Oct–Dec).
 </p>
 <table class="inline-fields">
   <tr>
     <th>L/day @ 40 °C</th><th>Tank °C</th>
-    <th>Water out of the pipe Q1 °C</th><th>Q2 °C</th><th>Q3 °C</th><th>Q4 °C</th>
+    <th>Pipe Q1 °C</th><th>Pipe Q2 °C</th><th>Pipe Q3 °C</th><th>Pipe Q4 °C</th>
   </tr>
   <tr>
     <td><input name="dhw_l" value="{g('dhw_l')}"></td>
     <td><input name="dhw_tank" value="{g('dhw_tank')}"></td>
-    <td><input name="dhw_p1" value="{g('dhw_p1')}"></td>
-    <td><input name="dhw_p2" value="{g('dhw_p2')}"></td>
-    <td><input name="dhw_p3" value="{g('dhw_p3')}"></td>
-    <td><input name="dhw_p4" value="{g('dhw_p4')}"></td>
+    <td><input name="dhw_pipe_c__0" value="{g('dhw_pipe_c__0') or g('dhw_p1')}" inputmode="decimal"></td>
+    <td><input name="dhw_pipe_c__1" value="{g('dhw_pipe_c__1') or g('dhw_p2')}" inputmode="decimal"></td>
+    <td><input name="dhw_pipe_c__2" value="{g('dhw_pipe_c__2') or g('dhw_p3')}" inputmode="decimal"></td>
+    <td><input name="dhw_pipe_c__3" value="{g('dhw_pipe_c__3') or g('dhw_p4')}" inputmode="decimal"></td>
   </tr>
 </table>
 </fieldset>
@@ -3248,7 +3415,10 @@ def parse_demand_fields(fields: dict) -> dict:
         "dhw_liters_40": f("dhw_l", 200),
         "dhw_tank_c": clamp_tank_c(f("dhw_tank", 60)),
         "dhw_pipe_c": (
-            f("dhw_p1", 8), f("dhw_p2", 10), f("dhw_p3", 12), f("dhw_p4", 10),
+            f("dhw_pipe_c__0", f("dhw_p1", 8)),
+            f("dhw_pipe_c__1", f("dhw_p2", 10)),
+            f("dhw_pipe_c__2", f("dhw_p3", 12)),
+            f("dhw_pipe_c__3", f("dhw_p4", 10)),
         ),
         "dhw_from": 8,
         "dhw_to": 18,
@@ -3278,17 +3448,15 @@ def parse_demand_fields(fields: dict) -> dict:
         "hp_source": (first("hpsrc") or "both").lower(),
         "lunch_kwh": f("lunch", 30),
         "night_kwh": f("night", 40),
-        "import_cap_kw": [f(f"imp_{i}", 2.0) for i in range(1, 13)],
+        "import_cap_kw": [f(f"import_cap_kw__{i}", f(f"imp_{i+1}", 2.0)) for i in range(12)],
         "peak_eur_kw_month": f("peak_eur", 6.33),
         "fixed_ct": f("fixed_ct", 0.0),
-        "prices": {key: f(key, default_prices()[key]) for key in default_prices()},
+        "prices": {key: f(f"prices__{key}", f(key, default_prices()[key])) for key in default_prices()},
         "hp_cop": {f"{a}/{b}": cop[(a, b)] for a, b in cop},
         "hp_kw": {f"{a}/{b}": kw[(a, b)] for a, b in kw},
         "lon": f("lon", 15),
     }
     return demand
-
-
 def demand_to_form_values(demand: dict) -> dict[str, str]:
     if not demand:
         return demand_form_defaults()
@@ -3312,8 +3480,10 @@ def demand_to_form_values(demand: dict) -> dict[str, str]:
         if src in demand and demand[src] is not None:
             out[dst] = str(demand[src])
     pipes = demand.get("dhw_pipe_c") or ()
-    for i, val in enumerate(pipes, 1):
-        out[f"dhw_p{i}"] = str(val)
+    for i, val in enumerate(pipes):
+        out[f"dhw_pipe_c__{i}"] = str(val)
+        # keep old name for existing forms / AI help during transition
+        out[f"dhw_p{i+1}"] = str(val)
     for key, dst in (("eta_pv_batt", "epvb"), ("eta_pv_ac", "epva"), ("eta_pv_dc", "epvd"),
                      ("eta_batt_ac", "ebac"), ("eta_batt_dc", "ebdc"), ("eta_ac_dc", "eacd"),
                      ("soc_min", "socmin"), ("soc_plan_min", "socplan"), ("soc_max", "socmax"), ("soc_start", "soc0")):
@@ -3321,13 +3491,17 @@ def demand_to_form_values(demand: dict) -> dict[str, str]:
             x = float(demand[key])
             out[dst] = str(int(round(x * 100)) if x <= 1.5 else int(round(x)))
     caps = demand.get("import_cap_kw") or []
-    for i, cap in enumerate(caps, 1):
-        out[f"imp_{i}"] = str(cap)
+    for i, cap in enumerate(caps):
+        out[f"import_cap_kw__{i}"] = str(cap)
+        # keep old name for existing forms during transition
+        out[f"imp_{i+1}"] = str(cap)
     if demand.get("peak_eur_kw_month") is not None:
         out["peak_eur"] = str(demand["peak_eur_kw_month"])
     if demand.get("fixed_ct") is not None:
         out["fixed_ct"] = str(demand["fixed_ct"])
     for key, val in (demand.get("prices") or {}).items():
+        out[f"prices__{key}"] = str(val)
+        # keep old bare name for existing forms during transition
         out[str(key)] = str(val)
     for table, prefix in (("hp_cop", "cop"), ("hp_kw", "kw")):
         raw = demand.get(table) or {}
@@ -3338,3 +3512,376 @@ def demand_to_form_values(demand: dict) -> dict[str, str]:
                 src, flow = str(k).split("/")
             out[f"{prefix}_{src}_{flow}"] = str(val)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Multi-layer soil / water-pipe temperature model
+# Design (2026-11-25 0643):
+# Layers: 0.00, 0.05, 0.10, 0.20, 0.30, 0.40, 0.60 m
+# then 0.2 m steps to 2.40 m, then 3, 4, 5, 7, 10 m.
+# Pipe depth search starts at 0.6 m and steps 0.2 m down to 2.4 m.
+# First-run starting temperatures (only air temperature is known):
+#   0 m          : average of all January 1st 00:00 air temperatures
+#   current depth: average of all November 1st 10:00 air temperatures
+#   6 m          : overall average air temperature + 0.3 °C
+#                  Layers deeper than 6 m stay at the 6 m value
+#                  (heat gradient 3 °C / 100 m)
+# These three values are distributed linearly over all layers.
+# Every hour the layers exchange heat in BOTH directions. Top layer coupled to air with h_air = 5 W/m²/K. Phase-change model: each layer has temperature and ice fraction. Temperature stays at 0 °C while 0 < f_ice < 1.
+# (λ = 2.0 W/m/K) and volumetric heat capacity (1.62e6 J/m³/K).
+# After a depth is found where the pipe never goes below 4 °C in any year
+# (or 2.4 m is reached), the average temperature of every layer on
+# December 31 23:00 from year (start+2) to endyear becomes the stored
+# starting profile for future simulations and is written to
+# .pvgis_country_cache.json under _pipe_profiles.
+# version_pipe_simulation is kept at "0.2" until the values are realistic.
+# If even at 2.4 m the temperature goes below 4 °C, the location is marked
+# as permafrost.
+# ---------------------------------------------------------------------------
+DEPTHS_M = (
+    [0.0, 0.05, 0.10, 0.20, 0.30, 0.40, 0.60]
+    + [round(0.8 + 0.2 * i, 2) for i in range(9)]   # 0.8 … 2.4
+    + [3.0, 4.0, 5.0, 7.0, 10.0]
+)
+
+def _layer_properties(depth_m: float, f_ice: float = 0.0) -> tuple[float, float]:
+    """Return (thermal conductivity W/m/K, volumetric heat capacity J/m³/K).
+    Average soil: θ = 0.22 m³ water / m³ soil.
+    Unfrozen: higher thermal mass, lower conductivity.
+    Frozen: lower thermal mass, higher conductivity.
+    """
+    theta = 0.22
+    rho_dry = 1500.0
+    c_mineral = 800.0
+    # water / ice
+    c_water = 4180.0
+    c_ice = 2100.0
+    rho_water = 1000.0
+    # effective volumetric heat capacity
+    c_vol = rho_dry * c_mineral + theta * rho_water * ((1.0 - f_ice) * c_water + f_ice * c_ice)
+    # conductivity: ice conducts better than liquid water
+    lambda_ = 1.2 + 0.8 * f_ice
+    return lambda_, c_vol
+
+def _latent_heat_per_m3() -> float:
+    """Latent heat of the pore water (J/m³) for θ = 0.22. Full value."""
+    return 0.22 * 1000.0 * 334000.0   # ≈ 73.5 MJ/m³
+
+def _apply_energy(T: float, f_ice: float, dE: float, dx: float, c_vol: float, L_vol: float) -> tuple[float, float]:
+    """Apply energy dE (J/m²) to a layer of thickness dx.
+    Temperature stays at 0 °C only while 0 < f_ice < 1.
+    Fully liquid layers above 0 °C stay sensible.
+    Fully frozen layers below 0 °C stay sensible.
+    """
+    if abs(dE) < 1e-9 or dx <= 0:
+        return T, f_ice
+    dE_vol = dE / max(dx, 0.05)          # J/m³
+
+    # Fully liquid and above freezing: pure sensible
+    if f_ice <= 0.0 and T > 0.0:
+        T_new = T + dE_vol / c_vol
+        if T_new >= 0.0:
+            return T_new, 0.0
+        # crossed into freezing: put excess into ice
+        excess = -T_new * c_vol
+        f_new = excess / L_vol
+        if f_new < 1.0:
+            return 0.0, f_new
+        return -(f_new - 1.0) * L_vol / c_vol, 1.0
+
+    # Fully frozen and below freezing: pure sensible
+    if f_ice >= 1.0 and T < 0.0:
+        T_new = T + dE_vol / c_vol
+        if T_new <= 0.0:
+            return T_new, 1.0
+        # crossed into melting: put excess into melting
+        excess = T_new * c_vol
+        f_new = 1.0 - excess / L_vol
+        if f_new > 0.0:
+            return 0.0, f_new
+        return -f_new * L_vol / c_vol, 0.0
+
+    # Partially frozen (or exactly at 0): only ice fraction changes
+    df = -dE_vol / L_vol
+    f_new = f_ice + df
+    if 0.0 < f_new < 1.0:
+        return 0.0, f_new
+    if f_new <= 0.0:
+        return (-f_new * L_vol) / c_vol, 0.0
+    return -((f_new - 1.0) * L_vol) / c_vol, 1.0
+
+def estimate_pipe_depth_and_profile(weather: pd.DataFrame, startyear: int, endyear: int,
+                                    lat: float | None = None, lon: float | None = None,
+                                    cache_dir: Path | None = None, log=None) -> dict:
+    """
+    Multi-layer finite-difference soil temperature model for water-pipe depth.
+    See design comment above. version_pipe_simulation = "0.2".
+    """
+    import json as _json
+    PIPE_VERSION = "0.3f"   # 0.3f = start values = average from full run
+    cache_key = None
+    if lat is not None and lon is not None:
+        cache_key = f"{round(float(lat), 3)},{round(float(lon), 3)}"
+        path, cache = _load_country_cache(cache_dir)
+        profiles = cache.get("_pipe_profiles")
+        if isinstance(profiles, dict) and cache_key in profiles:
+            stored = profiles[cache_key]
+            stored_ver = str(stored.get("version_pipe_simulation") or "")
+            if stored_ver == PIPE_VERSION and stored.get("start_temperatures"):
+                return {
+                    "depth_m": float(stored.get("depth_m") or 0.6),
+                    "permafrost": bool(stored.get("permafrost", False)),
+                    "starting_profile": stored.get("start_temperatures") or {},
+                    "start_ice_percent": stored.get("start_ice_percent") or {},
+                    "hourly_pipe_c": None,
+                    "depths": DEPTHS_M,
+                }
+
+    if weather is None or weather.empty or "T2m" not in weather.columns:
+        return {"depth_m": 0.6, "permafrost": False, "starting_profile": {}, "hourly_pipe_c": None, "depths": DEPTHS_M}
+
+    w = weather.copy()
+    if not isinstance(w.index, pd.DatetimeIndex):
+        if "time" in w.columns:
+            w["time"] = pd.to_datetime(w["time"], utc=True)
+            w = w.set_index("time")
+        else:
+            return {"depth_m": 0.6, "permafrost": False, "starting_profile": {}, "hourly_pipe_c": None, "depths": DEPTHS_M}
+    w = w.sort_index()
+    w = w[(w.index.year >= startyear) & (w.index.year <= endyear)]
+    if w.empty:
+        return {"depth_m": 0.6, "permafrost": False, "starting_profile": {}, "hourly_pipe_c": None, "depths": DEPTHS_M}
+
+    t_air = w["T2m"].astype(float)
+    n_hours = len(t_air)
+    n_layers = len(DEPTHS_M)
+
+    # ------------------------------------------------------------------
+    # Starting values
+    # ≤ 0.6 m : December average of the starting year, clamped to ≥ 0
+    # > 0.6 m and < 10 m : average air temperature of all years
+    # ≥ 10 m : average air temperature of all years + 0.3 °C
+    # ------------------------------------------------------------------
+    dec_mask = (t_air.index.year == startyear) & (t_air.index.month == 12)
+    t_dec = float(t_air[dec_mask].mean()) if dec_mask.any() else float(t_air.mean())
+    t_dec = max(0.0, t_dec)
+    t_all = float(t_air.mean())          # all years
+    t_deep = t_all + 0.3                 # geothermal gradient
+
+    start_T = np.zeros(n_layers)
+    start_F = np.zeros(n_layers)
+    for i, d in enumerate(DEPTHS_M):
+        if d <= 0.6:
+            start_T[i] = t_dec
+            start_F[i] = 0.0
+        elif d < 10.0:
+            start_T[i] = t_all
+            start_F[i] = 1.0 if t_all < 0.0 else 0.0
+        else:
+            start_T[i] = t_deep
+            start_F[i] = 1.0 if t_deep < 0.0 else 0.0
+
+    # store the designed starting values (before iterations)
+    designed_start_T = start_T.copy()
+    designed_start_F = start_F.copy()
+
+    L_vol = _latent_heat_per_m3()
+    h_air = 5.0
+    n_sub = 12
+    dt = 3600.0 / n_sub
+
+    def _run_one_year(t_air_year: pd.Series, T0: np.ndarray, F0: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Run one year and return (T_end, F_end, hourly_T_at_pipe_depths)."""
+        n = len(t_air_year)
+        T = np.zeros((n, n_layers))
+        F = np.zeros((n, n_layers))
+        T[0, :] = T0
+        F[0, :] = F0
+        for h in range(1, n):
+            current_T = T[h - 1].copy()
+            current_F = F[h - 1].copy()
+            for _sub in range(n_sub):
+                dx0 = max(0.05, DEPTHS_M[1] - DEPTHS_M[0])
+                lam0, cvol0 = _layer_properties(DEPTHS_M[0], current_F[0])
+                flux_air = h_air * (float(t_air_year.iloc[h]) - current_T[0])
+                dE0 = flux_air * dt
+                current_T[0], current_F[0] = _apply_energy(
+                    current_T[0], current_F[0], dE0, dx0, cvol0, L_vol
+                )
+                fluxes = np.zeros(n_layers - 1)
+                for i in range(1, n_layers):
+                    d = DEPTHS_M[i]
+                    d_prev = DEPTHS_M[i - 1]
+                    dx = max(0.05, d - d_prev)
+                    lam, _ = _layer_properties(d, current_F[i])
+                    fluxes[i - 1] = lam * (current_T[i - 1] - current_T[i]) / dx
+                for i in range(1, n_layers):
+                    d = DEPTHS_M[i]
+                    d_prev = DEPTHS_M[i - 1]
+                    dx = max(0.05, d - d_prev)
+                    _, cvol = _layer_properties(d, current_F[i])
+                    dE = fluxes[i - 1] * dt
+                    current_T[i], current_F[i] = _apply_energy(
+                        current_T[i], current_F[i], dE, dx, cvol, L_vol
+                    )
+                    if i - 1 > 0:
+                        _, cvol_prev = _layer_properties(d_prev, current_F[i - 1])
+                        current_T[i - 1], current_F[i - 1] = _apply_energy(
+                            current_T[i - 1], current_F[i - 1], -dE, dx, cvol_prev, L_vol
+                        )
+                current_T = np.clip(current_T, -40.0, 40.0)
+            T[h, :] = current_T
+            F[h, :] = current_F
+        return T[-1, :], F[-1, :], T
+
+    # 3 iterations of the starting year to obtain stable Dec 31 23:00 state
+    t_air_start = t_air[t_air.index.year == startyear]
+    if len(t_air_start) < 24 * 30:
+        t_air_start = t_air.iloc[:24 * 365]
+    T_cur = start_T.copy()
+    F_cur = start_F.copy()
+    for it in range(1, 4):
+        msg = f"Starting values iterations [{it}/3]"
+        print(msg)
+        if callable(log):
+            try:
+                log(msg)
+            except Exception:
+                pass
+        T_end, F_end, _ = _run_one_year(t_air_start, T_cur, F_cur)
+        T_cur = T_end
+        F_cur = F_end
+
+    # These become the real starting values
+    start_T = T_cur
+    start_F = F_cur
+
+    # Full multi-year simulation with the obtained starting state
+    sim_hours = n_hours
+    T = np.zeros((sim_hours, n_layers))
+    F_ice = np.zeros((sim_hours, n_layers))
+    T[0, :] = start_T
+    F_ice[0, :] = start_F
+    lowest_T = np.full(n_layers, 99.0)
+
+    last_year = None
+    for h in range(1, sim_hours):
+        year = int(w.index[h].year)
+        if year != last_year:
+            last_year = year
+            msg = f"Pipe simulation year {year}"
+            print(msg)
+            if callable(log):
+                try:
+                    log(msg)
+                except Exception:
+                    pass
+        current_T = T[h - 1].copy()
+        current_F = F_ice[h - 1].copy()
+        for _sub in range(n_sub):
+            dx0 = max(0.05, DEPTHS_M[1] - DEPTHS_M[0])
+            lam0, cvol0 = _layer_properties(DEPTHS_M[0], current_F[0])
+            flux_air = h_air * (float(t_air.iloc[h]) - current_T[0])
+            dE0 = flux_air * dt
+            current_T[0], current_F[0] = _apply_energy(
+                current_T[0], current_F[0], dE0, dx0, cvol0, L_vol
+            )
+            fluxes = np.zeros(n_layers - 1)
+            for i in range(1, n_layers):
+                d = DEPTHS_M[i]
+                d_prev = DEPTHS_M[i - 1]
+                dx = max(0.05, d - d_prev)
+                lam, _ = _layer_properties(d, current_F[i])
+                fluxes[i - 1] = lam * (current_T[i - 1] - current_T[i]) / dx
+            for i in range(1, n_layers):
+                d = DEPTHS_M[i]
+                d_prev = DEPTHS_M[i - 1]
+                dx = max(0.05, d - d_prev)
+                _, cvol = _layer_properties(d, current_F[i])
+                dE = fluxes[i - 1] * dt
+                current_T[i], current_F[i] = _apply_energy(
+                    current_T[i], current_F[i], dE, dx, cvol, L_vol
+                )
+                if i - 1 > 0:
+                    _, cvol_prev = _layer_properties(d_prev, current_F[i - 1])
+                    current_T[i - 1], current_F[i - 1] = _apply_energy(
+                        current_T[i - 1], current_F[i - 1], -dE, dx, cvol_prev, L_vol
+                    )
+            current_T = np.clip(current_T, -40.0, 40.0)
+        T[h, :] = current_T
+        F_ice[h, :] = current_F
+        lowest_T = np.minimum(lowest_T, current_T)
+
+    # Depth selection from lowest temperature of each layer over the full run
+    successful_depth = 0.6
+    hourly_pipe = T[:, 0]
+    permafrost = False
+    found = False
+    for i, d in enumerate(DEPTHS_M):
+        if d < 0.6 or d > 2.4:
+            continue
+        if lowest_T[i] >= 4.0:
+            successful_depth = d
+            hourly_pipe = T[:, i]
+            found = True
+            break
+    if not found:
+        permafrost = True
+        successful_depth = 2.4
+        try:
+            idx = DEPTHS_M.index(2.4)
+            hourly_pipe = T[:, idx]
+        except ValueError:
+            hourly_pipe = T[:, -1]
+
+    # After the full run: starting values = average temperature and ice percent
+    # of every layer over the whole simulation (Dec 31 23:00 of each year).
+    start_temperatures = {}
+    start_ice_percent = {}
+    dec31_T = {f"{d:.2f}": [] for d in DEPTHS_M}
+    dec31_F = {f"{d:.2f}": [] for d in DEPTHS_M}
+    for year in range(startyear, endyear + 1):
+        mask = (w.index.year == year) & (w.index.month == 12) & (w.index.day == 31) & (w.index.hour == 23)
+        if mask.any():
+            idx = int(np.where(mask)[0][0])
+            if idx < sim_hours:
+                for i, d in enumerate(DEPTHS_M):
+                    dec31_T[f"{d:.2f}"].append(float(T[idx, i]))
+                    dec31_F[f"{d:.2f}"].append(float(F_ice[idx, i]))
+    for i, d in enumerate(DEPTHS_M):
+        key = f"{d:.2f}"
+        vals_T = dec31_T[key]
+        vals_F = dec31_F[key]
+        if vals_T:
+            start_temperatures[key] = round(float(np.mean(vals_T)), 2)
+            start_ice_percent[key] = round(float(np.mean(vals_F)) * 100.0, 1)
+        else:
+            start_temperatures[key] = round(float(designed_start_T[i]), 2)
+            start_ice_percent[key] = round(float(designed_start_F[i]) * 100.0, 1)
+
+    result = {
+        "depth_m": successful_depth,
+        "start_temperatures": start_temperatures,
+        "start_ice_percent": start_ice_percent,
+        "hourly_pipe_c": pd.Series(hourly_pipe, index=w.index[:len(hourly_pipe)]),
+        "depths": DEPTHS_M,
+    }
+
+    if cache_key:
+        path, cache = _load_country_cache(cache_dir)
+        profiles = cache.get("_pipe_profiles")
+        if not isinstance(profiles, dict):
+            profiles = {}
+        profiles[cache_key] = {
+            "depth_m": successful_depth,
+            "start_temperatures": start_temperatures,
+            "start_ice_percent": start_ice_percent,
+            "version_pipe_simulation": PIPE_VERSION,
+        }
+        cache["_pipe_profiles"] = profiles
+        try:
+            path.write_text(_json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"PIPE CACHE written for {cache_key}")
+        except Exception as e:
+            print(f"PIPE CACHE write failed: {e}")
+    return result
